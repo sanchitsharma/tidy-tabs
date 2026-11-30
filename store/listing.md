@@ -117,10 +117,10 @@ Free · Public · All regions.
 Max 500 characters.
 
 ```
-No account needed. Claude needs a local helper (macOS/Linux), so test without it:
-1. Open ~8 tabs where 2+ sites have 2+ tabs each (e.g. 2 Wikipedia, 2 GitHub pages).
-2. Click the toolbar icon: the popup shows "Set up the Claude helper" with the install command.
-3. Press "Tidy now": tabs are grouped by website into named tab groups.
+No account needed. Claude needs a local helper (macOS/Linux); test without it:
+1. Open ~8 tabs, 2+ sites with 2+ tabs each (e.g. 2 Wikipedia, 2 GitHub).
+2. Toolbar icon: popup offers to set up the Claude helper.
+3. "Tidy now": tabs are grouped by website into named tab groups. It reads each tab's title and URL (chrome.tabs.query; needs tabs).
 4. AI grouping without Claude: Options > Backend > Gemini Nano or Ollama, Save, Tidy now.
 Setup: https://sanchitsharma.github.io/tidy-tabs/setup.html
 ```
