@@ -11,6 +11,7 @@ import {
   normalizeInstructions,
   renderInstructions,
   normalizeLimits,
+  isOtherLabel,
 } from './core.js';
 
 export const LABELS_MIN = 2;
@@ -122,7 +123,7 @@ export function normalizeLabels(raw, max = LABELS_MAX) {
     if (typeof l !== 'string') continue;
     const label = truncate(l.replace(/\s+/g, ' ').trim().split(' ').slice(0, 3).join(' '), LABEL_MAX).trim();
     const key = label.toLowerCase();
-    if (!label || key === OTHER_LABEL.toLowerCase() || seen.has(key)) continue;
+    if (!label || isOtherLabel(label) || seen.has(key)) continue;
     seen.add(key);
     out.push(label);
   }
@@ -161,7 +162,7 @@ export function assignmentsToGroups(raw, labels, idMap, maxGroups = LABELS_MAX) 
     const g = typeof a.group === 'string' ? a.group.trim() : '';
     let label = canon.get(g.toLowerCase());
     if (!label) {
-      if (g.toLowerCase() !== OTHER_LABEL.toLowerCase()) stats.unknownLabels.push(g);
+      if (!isOtherLabel(g)) stats.unknownLabels.push(g);
       label = OTHER_LABEL;
     }
     groupOfId[id] = label;

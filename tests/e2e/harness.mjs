@@ -127,7 +127,7 @@ export function tabState(sw) {
   return sw.evaluate(async () => {
     const tabs = await chrome.tabs.query({});
     const groups = await chrome.tabGroups.query({});
-    const title = new Map(groups.map((g) => [g.id, g.title]));
+    const title = new Map(groups.map((g) => [g.id, g.title.replace(/\u200B+$/, '')])); // drop our marker
     return tabs
       .sort((a, b) => a.windowId - b.windowId || a.index - b.index)
       .map((t) => ({ title: t.title, url: t.url, group: t.groupId === -1 ? null : title.get(t.groupId) }));
@@ -144,4 +144,88 @@ export async function tidyFromPopup(ctx, extId) {
     msg: 'tidy run to finish',
   });
   return popup;
+}
+
+/** Make the fake claude group by this table from now on: [[label, regexSource], …] in reply order. */
+export function setFakeTopics(b, topics) {
+  const f = join(b.home, 'fake-claude');
+  const s = readFileSync(f, 'utf8').replace(/^export FAKE_TOPICS=.*\n/m, '');
+  writeFileSync(
+    f,
+    s.replace('#!/bin/bash\n', `#!/bin/bash\nexport FAKE_TOPICS=${JSON.stringify(JSON.stringify(topics))}\n`),
+  );
+}
+
+/**
+ * Check the window against the last run's plan (lastRunFull.groups, in final order): every real
+ * cluster sits together in one tab group with its label and nothing else in it; the leftovers ("Other")
+ * sit together at the start or end, ungrouped (or in one group titled `otherGroup`); no other tab
+ * groups are left over; pinned tabs stay first. Returns a list of problems (empty = good).
+ */
+export async function layoutProblems(sw, { otherGroup = '', kept = [] } = {}) {
+  const { lastRunFull: run } = await sw.evaluate(() => chrome.storage.session.get('lastRunFull'));
+  const st = await sw.evaluate(async () => {
+    const [{ windowId }] = await chrome.tabs.query({ url: 'https://*/*' });
+    const tabs = (await chrome.tabs.query({ windowId })).sort((a, b) => a.index - b.index);
+    const groups = await chrome.tabGroups.query({ windowId });
+    return {
+      tabs: tabs.map((t) => ({ id: t.id, pinned: t.pinned, groupId: t.groupId, url: t.url })),
+      groups: groups.map((g) => ({ id: g.id, title: g.title, color: g.color })),
+    };
+  });
+  const problems = [];
+  if (!run?.groups) return ['no run record'];
+  const MARK = '\u200B';
+  // Hand-made groups kept as they are: same tabs, same title (no marker), together at the start.
+  const unpinned = st.tabs.filter((t) => !t.pinned);
+  let at = 0;
+  const keptIds = new Set();
+  for (const k of kept) {
+    const block = unpinned.slice(at, at + k.ids.length);
+    const g = st.groups.find((x) => x.title === k.title);
+    if (!g) problems.push(`kept group "${k.title}" is gone (or its title changed)`);
+    else if (block.map((t) => t.id).join() !== k.ids.join() || block.some((t) => t.groupId !== g.id))
+      problems.push(`kept group "${k.title}" is not intact at the start: ${block.map((t) => t.id)} vs ${k.ids}`);
+    at += k.ids.length;
+    k.ids.forEach((id) => keptIds.add(id));
+  }
+  st.groups = st.groups.filter((g) => !kept.some((k) => k.title === g.title));
+  for (const g of st.groups) if (!g.title.endsWith(MARK)) problems.push(`group "${g.title}" has no marker`);
+  for (const g of st.groups) g.title = g.title.replace(/\u200B+$/, '');
+  const isOther = (l) => /^(others?|misc\.?|miscellaneous|uncategori[sz]ed|unsorted|ungrouped)$/i.test(l.trim());
+  const clusters = run.groups.map((g) => ({ label: g.label, ids: g.tabs.map((t) => t.id), other: isOther(g.label) }));
+  const pinnedSeen = st.tabs.findIndex((t) => !t.pinned);
+  if (st.tabs.slice(pinnedSeen).some((t) => t.pinned)) problems.push('a pinned tab is after an unpinned one');
+  const planned = new Set(clusters.flatMap((c) => c.ids));
+  const order = st.tabs.filter((t) => planned.has(t.id)).map((t) => t.id);
+  const expected = clusters.flatMap((c) => c.ids);
+  if (order.join() !== expected.join()) problems.push(`order ${order} != plan ${expected}`);
+  // Planned tabs form one run (internal pages such as the popup tab may only sit before or after it).
+  const pos = st.tabs.map((t, i) => (planned.has(t.id) ? i : -1)).filter((i) => i >= 0);
+  if (pos.length && pos.at(-1) - pos[0] + 1 !== pos.length)
+    problems.push('a non-planned tab sits inside the tidied tabs');
+  const byId = new Map(st.tabs.map((t) => [t.id, t]));
+  const title = new Map(st.groups.map((g) => [g.id, g.title]));
+  const usedGroups = new Set();
+  for (const c of clusters) {
+    const gids = new Set(c.ids.map((id) => byId.get(id)?.groupId));
+    const want = c.other ? otherGroup : c.label;
+    const real = !c.other && c.ids.length >= 2 && clusters.filter((x) => !x.other).length > 0;
+    const grouped = c.other ? !!otherGroup : real;
+    if (!grouped) {
+      if ([...gids].some((g) => g !== -1)) problems.push(`"${c.label}" tabs should be ungrouped, are in ${[...gids]}`);
+      continue;
+    }
+    if (gids.size !== 1 || gids.has(-1)) {
+      problems.push(`"${c.label}" tabs are not in exactly one group (${[...gids]})`);
+      continue;
+    }
+    const [gid] = gids;
+    usedGroups.add(gid);
+    if (title.get(gid) !== want) problems.push(`group for "${c.label}" is titled "${title.get(gid)}", want "${want}"`);
+    const members = st.tabs.filter((t) => t.groupId === gid).map((t) => t.id);
+    if (members.length !== c.ids.length) problems.push(`group "${want}" also holds other tabs (${members})`);
+  }
+  for (const g of st.groups) if (!usedGroups.has(g.id)) problems.push(`stale group "${g.title}" left in the window`);
+  return problems;
 }

@@ -9,6 +9,14 @@ export const MAX_GROUPS_RANGE = [2, 16];
 export const TABS_PER_GROUP_RANGE = [2, 20];
 export const LABEL_MAX = 40;
 
+// Catch-all names a model (or a custom prompt) uses for leftovers. All of them mean "Other": the tabs
+// are placed together at the start or end, and only become a tab group if the user turns that on.
+const OTHER_RE = /^(others?|misc\.?|miscellaneous|uncategori[sz]ed|unsorted|ungrouped|everything else|rest)$/i;
+/** True for "Other" and its synonyms ("Others", "Miscellaneous", "Uncategorized", …). */
+export function isOtherLabel(label) {
+  return OTHER_RE.test(String(label ?? '').trim());
+}
+
 export const GROUPS_SCHEMA = {
   type: 'object',
   properties: {
@@ -328,10 +336,9 @@ export function repairGroups(raw, idMap, maxGroups = MAX_GROUPS) {
     used.add(id);
     leftovers.push(id);
   }
-  const isOther = (g) => g.label.toLowerCase() === OTHER_LABEL.toLowerCase();
   const kept = [];
   for (const g of out) {
-    if (isOther(g)) leftovers.push(...g.ids);
+    if (isOtherLabel(g.label)) leftovers.push(...g.ids);
     else if (g.ids.length < 2) {
       stats.singletons.push(...g.ids);
       leftovers.push(...g.ids);
@@ -421,12 +428,12 @@ export function isInternalTab(tab) {
 
 /** Domain groups worth acting on: real (non-"Other") groups with 2+ tabs. */
 export function realGroups(groups) {
-  return groups.filter((g) => g.label !== OTHER_LABEL && g.tabIds.length >= 2);
+  return groups.filter((g) => !isOtherLabel(g.label) && g.tabIds.length >= 2);
 }
 
 /** Labels capped at LABEL_MAX chars; at most MAX_GROUPS groups (largest kept), overflow into "Other". */
 export function capGroups(groups, max = MAX_GROUPS) {
-  const isOther = (g) => g.label.trim().toLowerCase() === OTHER_LABEL.toLowerCase();
+  const isOther = (g) => isOtherLabel(g.label);
   const real = groups
     .filter((g) => !isOther(g))
     .map((g) => ({ ...g, label: truncate(g.label.trim(), LABEL_MAX).trim() || 'Group' }));
@@ -439,4 +446,11 @@ export function capGroups(groups, max = MAX_GROUPS) {
     other = [...other, ...real.filter((g) => !keepSet.has(g)).flatMap((g) => g.tabIds)];
   }
   return other.length ? [...kept, { label: OTHER_LABEL, tabIds: other }] : kept;
+}
+
+/** Put the "Other" cluster first ('start') or last ('end', the default). */
+export function placeOther(groups, position = 'end') {
+  const other = groups.filter((g) => isOtherLabel(g.label));
+  const rest = groups.filter((g) => !isOtherLabel(g.label));
+  return position === 'start' ? [...other, ...rest] : [...rest, ...other];
 }

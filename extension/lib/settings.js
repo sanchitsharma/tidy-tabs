@@ -23,6 +23,10 @@ export const DEFAULTS = {
   groupingInstructions: '', // custom "how to group" prompt text; '' = the built-in prompt
   tabsPerGroup: 4, // {groups} = about 1 group per this many tabs
   maxGroups: 8, // {maxGroups}: the most tab groups a tidy creates (Other included)
+  otherPosition: 'end', // leftover tabs (fit no group): 'end' | 'start' of the window
+  otherAsGroup: false, // put leftovers in their own tab group
+  otherGroupName: 'Other', // title of that group
+  keepUserGroups: false, // leave tab groups the user made by hand as they are (moved to the start, not tidied)
 };
 
 export async function loadSettings() {

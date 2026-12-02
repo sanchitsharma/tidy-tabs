@@ -205,7 +205,9 @@ test('Re-tidy reuses its own groups instead of piling up duplicates', async () =
     const first = await b.sw.evaluate(async () => (await chrome.tabGroups.query({})).length);
     await sleep(300);
     await tidyFromPopup(b.ctx, b.extId);
-    const second = await b.sw.evaluate(async () => (await chrome.tabGroups.query({})).map((g) => g.title).sort());
+    const second = await b.sw.evaluate(async () =>
+      (await chrome.tabGroups.query({})).map((g) => g.title.replace(/\u200B+$/, '')).sort(),
+    );
     assert.equal(first, 2);
     assert.deepEqual(second, ['Python debugging', 'Trip to Lisbon']);
   } finally {

@@ -67,6 +67,11 @@
           monospace;
         resize: vertical;
       }
+      input.inline {
+        width: 12em;
+        padding: 2px 6px;
+        margin-top: -3px;
+      }
       .check {
         display: flex;
         gap: 8px;
@@ -247,6 +252,23 @@
       reuses/renames its own groups)</label
     >
     <label class="check"><input id="collapseGroups" type="checkbox" /> Collapse the groups after tidying</label>
+    <label class="check"
+      ><input id="keepUserGroups" type="checkbox" /> Leave tab groups I made myself as they are (they move to the start
+      of the window, as a block, and their tabs are not tidied)</label
+    >
+    <label for="otherPosition">Tabs that fit no group</label>
+    <select id="otherPosition">
+      <option value="end">Keep them together at the end</option>
+      <option value="start">Keep them together at the start</option>
+    </select>
+    <label class="check"
+      ><input id="otherAsGroup" type="checkbox" /> Put them in their own tab group, named
+      <input id="otherGroupName" type="text" maxlength="40" class="inline"
+    /></label>
+    <p class="hint">
+      A group the model calls "Other", "Others", "Miscellaneous" or "Uncategorized" counts as these tabs too, so it
+      always lands at the start or end. The group counts toward Maximum groups.
+    </p>
     <label class="check"
       ><input id="debugLogging" type="checkbox" /> Debug logging (include tab titles and hosts in run history and log
       files)</label

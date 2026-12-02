@@ -9,10 +9,14 @@ if (log) appendFileSync(log, JSON.stringify(process.argv.slice(2)) + '\n');
 const model = (process.argv.find((a) => a.startsWith('--model=')) || '--model=haiku').slice(8);
 
 const input = readFileSync(0, 'utf8');
-const TOPICS = [
-  ['Python debugging', /python|stackoverflow|pypi/i],
-  ['Trip to Lisbon', /lisbon|flight|hotel|booking/i],
-];
+// FAKE_TOPICS (JSON [[label, regexSource], …]) overrides the keyword table, so a test can change
+// the grouping between runs.
+const TOPICS = process.env.FAKE_TOPICS
+  ? JSON.parse(process.env.FAKE_TOPICS).map(([label, re]) => [label, new RegExp(re, 'i')])
+  : [
+      ['Python debugging', /python|stackoverflow|pypi/i],
+      ['Trip to Lisbon', /lisbon|flight|hotel|booking/i],
+    ];
 const groups = TOPICS.map(([label]) => ({ label, tabIds: [] }));
 const ungrouped = [];
 for (const line of input.split('\n')) {

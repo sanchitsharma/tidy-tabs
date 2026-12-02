@@ -1,7 +1,18 @@
 import '../test-support/no-network.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { planGroups, applyGroups, GROUP_COLORS } from '../lib/tab-groups.js';
+import {
+  planGroups,
+  applyGroups,
+  enforceOrder,
+  selectGroupable,
+  GROUP_COLORS,
+  OWN_MARK,
+  isOwnGroup,
+  markTitle,
+  stripMark,
+} from '../lib/tab-groups.js';
+import { isOtherLabel, placeOther } from '../lib/core.js';
 
 const C = (label, ...tabIds) => ({ label, tabIds });
 
@@ -33,13 +44,56 @@ test('planGroups: same title reused (case-insensitive), leftovers renamed, extra
   );
 });
 
-test('planGroups: singleton sitting in an owned group gets ungrouped; foreign groups untouched', () => {
+test('planGroups: leftover tabs leave any group, ours or not (else they sit between the new groups)', () => {
+  // 555 is not in the owned list: e.g. our group from before a browser restart (new window/group ids).
   const tabGroupOf = new Map([
+    [1, 555],
     [3, 100],
     [7, 555],
+    [8, -1],
   ]);
-  const { ungroup } = planGroups([C('Code', 1, 2), C('Solo', 3), C('Other', 7)], [{ id: 100, title: 'X' }], tabGroupOf);
-  assert.deepEqual(ungroup, [3]);
+  const { ungroup } = planGroups(
+    [C('Code', 1, 2), C('Solo', 3), C('Other', 7, 8)],
+    [{ id: 100, title: 'X' }],
+    tabGroupOf,
+  );
+  assert.deepEqual(ungroup, [3, 7]);
+});
+
+test('isOtherLabel / placeOther: catch-all names count as Other and go first or last', () => {
+  for (const l of ['Other', 'others', ' Miscellaneous ', 'Misc', 'Uncategorized', 'uncategorised', 'Unsorted'])
+    assert.ok(isOtherLabel(l), l);
+  for (const l of ['Other projects', 'Mother', 'Code']) assert.ok(!isOtherLabel(l), l);
+  const g = [C('Others', 9), C('Code', 1, 2), C('Mail', 3, 4)];
+  assert.deepEqual(
+    placeOther(g).map((c) => c.label),
+    ['Code', 'Mail', 'Others'],
+  );
+  assert.deepEqual(
+    placeOther(g, 'start').map((c) => c.label),
+    ['Others', 'Code', 'Mail'],
+  );
+});
+
+test('selectGroupable: Other becomes a named grey group only when asked, and only beside a real group', () => {
+  const cl = [C('Code', 1, 2), C('Other', 3)];
+  assert.deepEqual(
+    selectGroupable(cl).map((c) => c.label),
+    ['Code'],
+  );
+  assert.deepEqual(
+    selectGroupable(cl, { otherGroup: 'Others' }).map((c) => c.label),
+    ['Code', 'Others'],
+  );
+  assert.deepEqual(selectGroupable([C('Solo', 1), C('Other', 2, 3)], { otherGroup: 'Others' }), []);
+  const { actions } = planGroups([C('Other', 5, 6), C('Code', 1, 2)], [], new Map(), { otherGroup: 'Misc' });
+  assert.deepEqual(
+    actions.map((a) => [a.label, a.color]),
+    [
+      ['Misc', 'grey'],
+      ['Code', GROUP_COLORS[0]],
+    ],
+  );
 });
 
 // Fake chrome.tabs.group / tabGroups with Chrome semantics.
@@ -85,7 +139,8 @@ test('applyGroups: first run creates named groups; re-tidy reuses/renames, no du
   assert.deepEqual([r1.created, r1.reused, r1.renamed, r1.errors], [3, 0, 0, []]);
   assert.deepEqual(
     [...api.groups.values()].map((g) => g.title),
-    ['Code', 'Mail', 'Trip'],
+    ['Code', 'Mail', 'Trip'].map((t) => t + OWN_MARK),
+    'our groups carry the invisible marker',
   );
   assert.ok([...api.groups.values()].every((g) => g.collapsed === false));
 
@@ -99,7 +154,7 @@ test('applyGroups: first run creates named groups; re-tidy reuses/renames, no du
   });
   assert.deepEqual([r2.created, r2.reused, r2.renamed], [0, 1, 1]);
   assert.equal(api.groups.size, 2, 'no duplicate groups left behind');
-  assert.deepEqual([...api.groups.values()].map((g) => g.title).sort(), ['Docs', 'Mail']);
+  assert.deepEqual([...api.groups.values()].map((g) => stripMark(g.title)).sort(), ['Docs', 'Mail']);
   assert.equal(new Set(r2.ownedIds).size, 2);
 });
 
@@ -133,4 +188,98 @@ test('applyGroups: hanging API times out, stops, reports', async () => {
   assert.equal(r.errors.length, 1);
   assert.match(r.errors[0], /did not settle/);
   assert.ok(Date.now() - t0 < 3000);
+});
+
+test('applyGroups: an owned group emptied by the re-tidy is recreated instead of failing', async () => {
+  const api = fakeGroupsApi();
+  const strict = {
+    ...api,
+    group: async (opts) => {
+      if (opts.groupId != null && !api.groups.has(opts.groupId)) throw new Error(`No group with id: ${opts.groupId}.`);
+      return api.group(opts);
+    },
+  };
+  const r1 = await applyGroups({
+    windowId: 9,
+    clusters: [C('A', 1, 2), C('B', 3, 4)],
+    tabs: api.tabs([1, 2, 3, 4]),
+    api,
+  });
+  // Pretend group "B" vanished before the re-tidy reached it.
+  await api.ungroup([3, 4]);
+  const r2 = await applyGroups({
+    windowId: 9,
+    clusters: [C('A', 1, 2), C('C', 3, 4)],
+    tabs: api.tabs([1, 2, 3, 4]),
+    ownedIds: r1.ownedIds,
+    api: strict,
+  });
+  assert.deepEqual(r2.errors, []);
+  assert.deepEqual([...api.groups.values()].map((g) => stripMark(g.title)).sort(), ['A', 'C']);
+});
+
+test('enforceOrder: moves groups as blocks and leftovers as a block until the plan order holds', async () => {
+  let strip = [
+    { id: 5, groupId: -1 },
+    { id: 1, groupId: 10 },
+    { id: 2, groupId: 10 },
+    { id: 6, groupId: -1 },
+    { id: 3, groupId: 11 },
+    { id: 4, groupId: 11 },
+  ];
+  const moveIds = (ids, index) => {
+    const moving = strip.filter((t) => ids.includes(t.id));
+    strip = strip.filter((t) => !ids.includes(t.id));
+    strip.splice(index, 0, ...moving);
+  };
+  const api = {
+    query: async () => strip.map((t, index) => ({ ...t, index, pinned: false })),
+    moveGroup: async (gid, index) =>
+      moveIds(
+        strip.filter((t) => t.groupId === gid).map((t) => t.id),
+        index,
+      ),
+    moveTabs: async (ids, index) => moveIds(ids, index),
+  };
+  const clusters = [C('A', 1, 2), C('B', 3, 4), C('Other', 5, 6)];
+  const groupIdOf = new Map([
+    ['A', 10],
+    ['B', 11],
+  ]);
+  const r = await enforceOrder({ clusters, startIndex: 0, groupIdOf, api });
+  assert.deepEqual(r, { changed: true, ok: true, errors: [] });
+  assert.deepEqual(
+    strip.map((t) => t.id),
+    [1, 2, 3, 4, 5, 6],
+  );
+  assert.deepEqual(await enforceOrder({ clusters, startIndex: 0, groupIdOf, api }), {
+    changed: false,
+    ok: true,
+    errors: [],
+  });
+});
+
+test('marker: our groups are recognised by title after a restart (new ids, no stored ids)', async () => {
+  assert.equal(markTitle('Code'), 'Code\u200B');
+  assert.equal(markTitle(markTitle('Code')), 'Code\u200B', 'never doubled');
+  assert.equal(stripMark('Code\u200B'), 'Code');
+  assert.ok(isOwnGroup({ id: 7, title: 'Code\u200B' }));
+  assert.ok(isOwnGroup({ id: 7, title: 'Code' }, [7]), 'stored id still counts (groups from before the marker)');
+  assert.ok(!isOwnGroup({ id: 7, title: 'Code' }));
+
+  const api = fakeGroupsApi();
+  await api.group({ tabIds: [1, 2] }); // group 1: ours from before the restart (marked title)
+  await api.update(1, { title: markTitle('Code') });
+  await api.group({ tabIds: [3, 4] }); // group 2: the user's own, same name
+  await api.update(2, { title: 'Code' });
+  const r = await applyGroups({
+    windowId: 9,
+    clusters: [C('Code', 1, 2, 5), C('Mail', 6, 7)],
+    tabs: api.tabs([1, 2, 3, 4, 5, 6, 7]),
+    ownedIds: [], // ids were lost with the restart
+    api,
+  });
+  assert.deepEqual([r.reused, r.created], [1, 1], 'reused our marked group, created Mail');
+  assert.equal(api.member.get(5), 1);
+  assert.equal(api.groups.get(2).title, 'Code', "user's group not renamed or marked");
 });

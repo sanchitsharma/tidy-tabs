@@ -25,6 +25,16 @@ the model gets; **Reset to default** goes back to the built-in, benchmarked prom
 
 If the model fails, it falls back to grouping by website, and only when that finds at least 2 real groups.
 
+**Tabs that fit no group** always end up together, at the end of the window or (Options) at the start. Turn on
+**Put them in their own tab group** to get a final "Other" group (any name you like). A group the model calls
+"Others", "Miscellaneous" or "Uncategorized" counts as those tabs too. Leftover tabs are taken out of whatever group
+they were in, including groups you made by hand, so they never sit between the new groups.
+
+**Your own tab groups:** turn on **Leave tab groups I made myself as they are** and groups you made by hand are not
+tidied: they move, whole and unchanged, to the start of the window. Groups Tidy Tabs creates end their title with an
+invisible zero-width space, which is how it tells them apart, even after a browser restart. Rename one of its groups
+and the marker usually goes, so the group becomes yours.
+
 ## Install
 
 1. Install **Tidy Tabs AI** from the Chrome Web Store:
@@ -72,8 +82,8 @@ Claude (your Claude subscription)  â†’  {groups:[{label, tabIds}], ungrouped:[â€
   by their real URL.
 - **Moves are verified:** after reordering, the extension re-reads the window and compares it with the plan,
   retrying once with a single array move. The popup shows exactly what happened.
-- **Tab groups are reused:** re-tidying keeps or renames the groups it created earlier. Your own groups are never
-  renamed.
+- **Tab groups are reused:** re-tidying keeps or renames the groups it created earlier (found by the invisible
+  marker at the end of their title). Your own groups are never renamed.
 - **No helper?** The popup shows a "Set up the Claude helper" panel with the install command, and Tidy falls back to
   grouping by website.
 - **Extension ID:** `manifest.json` carries the Chrome Web Store item's public key, so an unpacked copy of

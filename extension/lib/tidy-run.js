@@ -1,9 +1,9 @@
 // One tidy run against the real browser: query -> cluster -> plan -> move+verify -> (tab groups).
 // Produces a diagnostics record (see lib/diagnostics.js). Uses chrome.* directly.
-import { computeMovePlan, isInternalTab, realGroups } from './core.js';
+import { computeMovePlan, isInternalTab, realGroups, placeOther } from './core.js';
 import { runCluster } from './backends.js';
 import { probeSettles } from './timeout.js';
-import { applyGroups } from './tab-groups.js';
+import { applyGroups, enforceOrder, isOwnGroup } from './tab-groups.js';
 import { applyWithVerification } from './move-strategies.js';
 import { effectiveTab, skippedKind } from './suspended.js';
 import { guessBrowser, describeGroups, classify, summarize, tabSummary, errorEntry, hintsFor } from './diagnostics.js';
@@ -20,6 +20,43 @@ export function probeTabGroups() {
 }
 
 /** Create/reuse named groups; group ids we own are persisted per window so re-tidy reuses them. */
+/**
+ * Move the user's own groups (in their current order) to the start of the unpinned tabs, as whole
+ * blocks (tabGroups.move keeps them intact). Returns { groups: [{title, size}], tabIds: Set, errors }.
+ */
+async function keepUserGroups(windowId, windowTabs) {
+  const out = { groups: [], tabIds: new Set(), errors: [] };
+  if (!(await probeTabGroups()).usable) return out;
+  const { ownedGroups = {} } = await chrome.storage.local.get('ownedGroups');
+  const ownedIds = ownedGroups[windowId] || [];
+  const groups = (await chrome.tabGroups.query({ windowId })).filter((g) => !isOwnGroup(g, ownedIds));
+  if (!groups.length) return out;
+  const sorted = [...windowTabs].sort((a, b) => a.index - b.index);
+  const firstIndex = (gid) => sorted.findIndex((t) => t.groupId === gid);
+  let index = sorted.filter((t) => t.pinned).length;
+  for (const g of groups.sort((a, b) => firstIndex(a.id) - firstIndex(b.id))) {
+    const ids = sorted.filter((t) => t.groupId === g.id).map((t) => t.id);
+    try {
+      await chrome.tabGroups.move(g.id, { index });
+    } catch (e) {
+      out.errors.push(`move group "${g.title}": ${e?.message || e}`);
+    }
+    index += ids.length;
+    ids.forEach((id) => out.tabIds.add(id));
+    out.groups.push({ title: g.title, size: ids.length });
+  }
+  return out;
+}
+
+/** Title for the leftovers tab group, or '' when leftovers stay ungrouped. */
+export function otherGroupTitle(settings) {
+  return settings.otherAsGroup
+    ? String(settings.otherGroupName || '')
+        .trim()
+        .slice(0, 40) || 'Other'
+    : '';
+}
+
 async function tabGroupsStep(windowId, clusters, settings, fallback) {
   const probe = await probeTabGroups();
   if (!probe.usable) return { skipped: probe.reason, errors: [probe.reason] };
@@ -32,6 +69,7 @@ async function tabGroupsStep(windowId, clusters, settings, fallback) {
     ownedIds: ownedGroups[windowId] || [],
     collapsed: !!settings.collapseGroups,
     fallback,
+    otherGroup: otherGroupTitle(settings),
     api: {
       queryGroups: (w) => chrome.tabGroups.query({ windowId: w }),
       group: (opts) => chrome.tabs.group(opts),
@@ -86,7 +124,17 @@ export async function runTidy({ windowId: hint, settings, onProgress = () => {},
     rec.env = await environment();
     const windowId = await resolveWindowId(hint);
     rec.windowId = windowId;
-    const windowTabs = await chrome.tabs.query({ windowId });
+    let windowTabs = await chrome.tabs.query({ windowId });
+    // "Leave my own tab groups as they are": groups the user made by hand (no marker in the title) are
+    // moved, whole, to the start of the window and their tabs are left out of the tidy.
+    rec.keptGroups = [];
+    if (settings.keepUserGroups) {
+      const kept = await keepUserGroups(windowId, windowTabs);
+      rec.keptGroups = kept.groups;
+      for (const m of kept.errors) rec.errors.push({ where: 'keepUserGroups', message: m });
+      if (kept.groups.length)
+        windowTabs = (await chrome.tabs.query({ windowId })).filter((t) => !kept.tabIds.has(t.id));
+    }
     // Suspended tabs (Tab Suspender & co.) get their real URL back so they are clustered like any page.
     const tabs = windowTabs
       .filter((t) => !t.pinned)
@@ -125,6 +173,8 @@ export async function runTidy({ windowId: hint, settings, onProgress = () => {},
     // unless Debug logging is on (see redactRecord); always available to "Copy diagnostics".
     rec.llm = result.exchanges || [];
     if (result.fallback) rec.errors.push({ where: 'backend', message: result.fallbackReason });
+    // Leftovers ("Other") go to the start or the end of the window, as set in Options.
+    result.groups = placeOther(result.groups, settings.otherPosition);
     rec.groups = describeGroups(result.groups, tabs);
     step(`backend done: ${result.groups.length} groups via ${result.backend}`);
     if (result.fallback && realGroups(result.groups).length < 2) {
@@ -164,6 +214,23 @@ export async function runTidy({ windowId: hint, settings, onProgress = () => {},
           ? `tab groups skipped: ${rec.tabGroups.skipped}`
           : `tab groups: ${rec.tabGroups.created} created, ${rec.tabGroups.reused} reused, ${rec.tabGroups.renamed} renamed`,
       );
+      if (!rec.tabGroups.skipped) {
+        // Adding tabs to an existing group can shift them; put everything back in plan order.
+        rec.reorder = await enforceOrder({
+          clusters: result.groups,
+          startIndex: plan.startIndex,
+          groupIdOf: rec.tabGroups.groupIdOf,
+          otherGroup: otherGroupTitle(settings),
+          api: {
+            query: () => chrome.tabs.query({ windowId }),
+            moveGroup: (id, index) => chrome.tabGroups.move(id, { index }),
+            moveTabs: (ids, index) => chrome.tabs.move(ids, { index }),
+          },
+        });
+        delete rec.tabGroups.groupIdOf; // a Map: not serializable into the run record
+        for (const m of rec.reorder.errors) rec.errors.push({ where: 'reorder', message: m });
+        if (rec.reorder.changed) step(`reordered after grouping: ${rec.reorder.ok ? 'ok' : 'still out of order'}`);
+      }
     }
   } catch (e) {
     rec.error = String(e?.message || e);
