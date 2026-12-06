@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {
   planGroups,
   applyGroups,
-  enforceOrder,
+  arrange,
   selectGroupable,
   GROUP_COLORS,
   OWN_MARK,
@@ -218,11 +218,15 @@ test('applyGroups: an owned group emptied by the re-tidy is recreated instead of
   assert.deepEqual([...api.groups.values()].map((g) => stripMark(g.title)).sort(), ['A', 'C']);
 });
 
-test('enforceOrder: moves groups as blocks and leftovers as a block until the plan order holds', async () => {
+test('arrange: blocks go to the end in order; loose tabs never land inside a group; browser pages last', async () => {
+  // Chrome rules: a tab moved between two tabs of one group joins it; moved to the very end it keeps
+  // its own group state.
   let strip = [
+    { id: 90, groupId: -1, pinned: true },
     { id: 5, groupId: -1 },
-    { id: 1, groupId: 10 },
     { id: 2, groupId: 10 },
+    { id: 1, groupId: 10 },
+    { id: 99, groupId: -1 }, // browser page (unplanned)
     { id: 6, groupId: -1 },
     { id: 3, groupId: 11 },
     { id: 4, groupId: 11 },
@@ -230,10 +234,16 @@ test('enforceOrder: moves groups as blocks and leftovers as a block until the pl
   const moveIds = (ids, index) => {
     const moving = strip.filter((t) => ids.includes(t.id));
     strip = strip.filter((t) => !ids.includes(t.id));
-    strip.splice(index, 0, ...moving);
+    const at = index === -1 ? strip.length : index;
+    strip.splice(at, 0, ...moving);
+    if (moving.length === 1 && moving[0].groupId === -1) {
+      const l = strip[at - 1];
+      const r = strip[at + 1];
+      if (l && r && l.groupId !== -1 && l.groupId === r.groupId) moving[0].groupId = l.groupId; // joins
+    }
   };
   const api = {
-    query: async () => strip.map((t, index) => ({ ...t, index, pinned: false })),
+    query: async () => strip.map((t, index) => ({ pinned: false, ...t, index })),
     moveGroup: async (gid, index) =>
       moveIds(
         strip.filter((t) => t.groupId === gid).map((t) => t.id),
@@ -246,17 +256,26 @@ test('enforceOrder: moves groups as blocks and leftovers as a block until the pl
     ['A', 10],
     ['B', 11],
   ]);
-  const r = await enforceOrder({ clusters, startIndex: 0, groupIdOf, api });
+  const r = await arrange({ clusters, groupIdOf, api });
   assert.deepEqual(r, { changed: true, ok: true, errors: [] });
   assert.deepEqual(
     strip.map((t) => t.id),
-    [1, 2, 3, 4, 5, 6],
+    [90, 1, 2, 3, 4, 5, 6, 99],
   );
-  assert.deepEqual(await enforceOrder({ clusters, startIndex: 0, groupIdOf, api }), {
-    changed: false,
-    ok: true,
-    errors: [],
-  });
+  assert.ok(
+    strip.filter((t) => [5, 6, 99].includes(t.id)).every((t) => t.groupId === -1),
+    'no tab joined a group',
+  );
+  assert.deepEqual(await arrange({ clusters, groupIdOf, api }), { changed: false, ok: true, errors: [] });
+
+  // Leftovers at the start.
+  const start = [C('Other', 5, 6), C('A', 1, 2), C('B', 3, 4)];
+  const r2 = await arrange({ clusters: start, groupIdOf, api });
+  assert.equal(r2.ok, true);
+  assert.deepEqual(
+    strip.map((t) => t.id),
+    [90, 5, 6, 1, 2, 3, 4, 99],
+  );
 });
 
 test('marker: our groups are recognised by title after a restart (new ids, no stored ids)', async () => {
@@ -282,4 +301,63 @@ test('marker: our groups are recognised by title after a restart (new ids, no st
   assert.deepEqual([r.reused, r.created], [1, 1], 'reused our marked group, created Mail');
   assert.equal(api.member.get(5), 1);
   assert.equal(api.groups.get(2).title, 'Code', "user's group not renamed or marked");
+});
+
+// Phi refuses its own "managed" tabs in any group and rejects the whole tabs.group call.
+const PHI_ERROR = 'Phi-managed tabs (bookmark / pinned / AI) cannot be added to tab groups.';
+function phiApi(managed) {
+  const api = fakeGroupsApi();
+  const group = api.group;
+  api.group = async (opts) => {
+    if (opts.tabIds.some((id) => managed.includes(id))) throw new Error(PHI_ERROR);
+    return group(opts);
+  };
+  return api;
+}
+
+test('Phi: a group with managed tabs keeps the others; refused tabs are reported, not left in the middle', async () => {
+  const api = phiApi([3, 8]);
+  const r = await applyGroups({
+    windowId: 1,
+    clusters: [C('Code', 1, 2, 3), C('Mail', 4, 8), C('Trip', 5, 6), C('Other', 7)],
+    tabs: api.tabs([1, 2, 3, 4, 5, 6, 7, 8]),
+    api,
+  });
+  assert.deepEqual(r.errors, []);
+  assert.deepEqual(r.ungroupable.sort(), [3, 4, 8], 'Mail had 1 groupable tab left: it joins the leftovers too');
+  assert.deepEqual([...api.groups.values()].map((g) => stripMark(g.title)).sort(), ['Code', 'Trip']);
+  assert.equal(api.member.get(3), undefined);
+  assert.equal(api.member.get(4), undefined, 'the lone Mail tab was ungrouped again');
+  assert.equal(r.notes.length, 2);
+});
+
+test('Phi: re-tidy into an existing group of ours also skips the managed tabs', async () => {
+  const api = phiApi([9]);
+  const r1 = await applyGroups({
+    windowId: 1,
+    clusters: [C('A', 1, 2), C('B', 3, 4)],
+    tabs: api.tabs([1, 2, 3, 4]),
+    api,
+  });
+  const r2 = await applyGroups({
+    windowId: 1,
+    clusters: [C('A', 1, 2, 9), C('B', 3, 4)],
+    tabs: api.tabs([1, 2, 3, 4, 9]),
+    ownedIds: r1.ownedIds,
+    api,
+  });
+  assert.deepEqual([r2.ungroupable, r2.errors, r2.reused], [[9], [], 2]);
+});
+
+test('Phi: the leftovers group accepts one tab', async () => {
+  const api = phiApi([5]);
+  const r = await applyGroups({
+    windowId: 1,
+    clusters: [C('Code', 1, 2), C('Other', 3, 5)],
+    tabs: api.tabs([1, 2, 3, 5]),
+    otherGroup: 'Others',
+    api,
+  });
+  assert.deepEqual(r.ungroupable, [5]);
+  assert.deepEqual([...api.groups.values()].map((g) => stripMark(g.title)).sort(), ['Code', 'Others']);
 });

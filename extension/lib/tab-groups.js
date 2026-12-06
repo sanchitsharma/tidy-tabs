@@ -61,11 +61,10 @@ export function planGroups(clusters, owned = [], tabGroupOf = new Map(), { fallb
   let colorIndex = 0;
   const actions = groupable.map((c) => {
     const color = c.other ? 'grey' : GROUP_COLORS[colorIndex++ % (GROUP_COLORS.length - 1)];
-    if (matched.has(c)) return { label: c.label, tabIds: c.tabIds, color, groupId: matched.get(c).id, action: 'reuse' };
+    const base = { label: c.label, tabIds: c.tabIds, color, other: !!c.other };
+    if (matched.has(c)) return { ...base, groupId: matched.get(c).id, action: 'reuse' };
     const g = take(() => true);
-    return g
-      ? { label: c.label, tabIds: c.tabIds, color, groupId: g.id, action: 'rename' }
-      : { label: c.label, tabIds: c.tabIds, color, groupId: null, action: 'create' };
+    return g ? { ...base, groupId: g.id, action: 'rename' } : { ...base, groupId: null, action: 'create' };
   });
   // Tabs that end up in no group leave whatever group they are in now, ours or not: otherwise a
   // leftover tab stays inside an old group (e.g. one from before a browser restart, when window and
@@ -115,19 +114,12 @@ export async function applyGroups({
   const groupIdOf = new Map(); // label -> group id, for putting groups in order afterwards
   // Group first, ungroup leftovers after: ungrouping first can empty an old group, which Chrome then
   // deletes, so reusing or renaming it would fail.
+  const ungroupable = []; // tabs the browser refuses to put in any tab group (e.g. Phi-managed tabs)
+  const notes = [];
   for (const a of plan.actions) {
     try {
-      const create = { tabIds: a.tabIds, createProperties: { windowId } };
-      let groupId;
-      if (a.groupId != null) {
-        try {
-          groupId = await call(() => api.group({ tabIds: a.tabIds, groupId: a.groupId }), 'tabs.group');
-        } catch (e) {
-          if (!/no group with id/i.test(String(e?.message))) throw e;
-          groupId = await call(() => api.group(create), 'tabs.group'); // the old group is gone: make a new one
-          a.action = 'create';
-        }
-      } else groupId = await call(() => api.group(create), 'tabs.group');
+      const groupId = await groupAction(a);
+      if (groupId == null) continue; // every tab was refused or too few were left: handled below
       groupIdOf.set(a.label, groupId);
       await call(
         () => api.update(groupId, { title: markTitle(a.label), color: a.color, collapsed }),
@@ -140,6 +132,69 @@ export async function applyGroups({
       if (/did not settle/.test(String(e?.message))) break; // API hangs: stop trying
     }
   }
+
+  /** Group a.tabIds (reusing a.groupId when it still exists). Returns the group id, or null. */
+  async function groupAction(a) {
+    const create = { tabIds: a.tabIds, createProperties: { windowId } };
+    try {
+      if (a.groupId == null) return await call(() => api.group(create), 'tabs.group');
+      try {
+        return await call(() => api.group({ tabIds: a.tabIds, groupId: a.groupId }), 'tabs.group');
+      } catch (e) {
+        if (!/no group with id/i.test(String(e?.message))) throw e;
+        a.action = 'create'; // the old group is gone: make a new one
+        a.groupId = null;
+        return await call(() => api.group(create), 'tabs.group');
+      }
+    } catch (e) {
+      if (/did not settle/.test(String(e?.message)) || a.tabIds.length < 2) throw e;
+      // Some browsers refuse certain tabs in any group (Phi: "Phi-managed tabs (bookmark / pinned / AI)
+      // cannot be added to tab groups") and then reject the whole call. Add the tabs one by one, keep
+      // the ones it accepts, and send the refused ones to the leftovers.
+      let gid = a.groupId;
+      const accepted = [];
+      const refused = [];
+      for (const id of a.tabIds) {
+        const one = (g) =>
+          call(
+            () =>
+              api.group(g != null ? { tabIds: [id], groupId: g } : { tabIds: [id], createProperties: { windowId } }),
+            'tabs.group',
+          );
+        try {
+          gid = await one(gid);
+          accepted.push(id);
+        } catch (e1) {
+          if (gid != null && /no group with id/i.test(String(e1?.message))) {
+            try {
+              gid = await one(null);
+              accepted.push(id);
+              a.action = 'create';
+              continue;
+            } catch {
+              /* fall through: refused */
+            }
+          }
+          refused.push(id);
+        }
+      }
+      const minimum = a.other ? 1 : MIN_GROUP_SIZE;
+      if (accepted.length < minimum) {
+        if (accepted.length) await call(() => api.ungroup(accepted), 'tabs.ungroup').catch(() => {});
+        refused.push(...accepted);
+        accepted.length = 0;
+      }
+      ungroupable.push(...refused.filter((id) => !accepted.includes(id)));
+      notes.push(
+        `"${a.label}": the browser won't put ${refused.length} of its ${a.tabIds.length} tabs in a tab group; ` +
+          'they were moved to the leftover tabs',
+      );
+      if (!accepted.length) return null;
+      a.tabIds = accepted;
+      if (a.groupId == null && a.action !== 'create') a.action = 'create';
+      return gid;
+    }
+  }
   if (plan.ungroup.length) {
     try {
       await call(() => api.ungroup(plan.ungroup), 'tabs.ungroup');
@@ -148,9 +203,13 @@ export async function applyGroups({
       errors.push(`ungroup: ${e?.message || e}`);
     }
   }
+  // Refused tabs may still sit in an old group: take them out (the browser may refuse that too).
+  for (const id of ungroupable) await call(() => api.ungroup([id]), 'tabs.ungroup').catch(() => {});
   return {
     ownedIds: nowOwned,
     groupIdOf,
+    ungroupable,
+    notes,
     ...counts,
     errors,
     actions: plan.actions.map(({ label, action, groupId, tabIds }) => ({
@@ -163,34 +222,63 @@ export async function applyGroups({
 }
 
 /**
- * Grouping can shift tabs (adding tabs to an existing group moves them next to it). Put clusters back
- * in plan order: a cluster that became a tab group moves as one block (tabGroups.move), other tabs
- * move as a block. api = { query() -> window tabs, moveGroup(groupId, index), moveTabs(ids, index) }.
+ * Lay the window out in plan order once group membership is set. Every block is moved, in order, to
+ * the very end of the window: a cluster that is a tab group moves as one block (tabGroups.move), a loose
+ * cluster moves tab by tab. Moving to the end never drops a tab inside another group (a loose tab moved
+ * between two tabs of a group would join it), so membership stays exactly as set. Browser pages and
+ * other unplanned loose tabs then go after the plan; pinned tabs and the user's kept groups stay first.
+ * clusters: [{label, tabIds, loose?}] in final order. api = { query(), moveGroup(id, index), moveTabs(ids, index) }.
  * Returns { changed, ok, errors }.
  */
-export async function enforceOrder({ clusters, startIndex, groupIdOf = new Map(), otherGroup = '', api }) {
+export async function arrange({ clusters, groupIdOf = new Map(), otherGroup = '', api }) {
   const errors = [];
   const expected = clusters.flatMap((c) => c.tabIds);
-  const current = async () => {
-    const want = new Set(expected);
-    return (await api.query())
-      .filter((t) => !t.pinned && want.has(t.id))
-      .sort((a, b) => a.index - b.index)
-      .map((t) => t.id);
-  };
-  const same = (a) => a.length === expected.length && a.every((id, i) => id === expected[i]);
-  if (same(await current())) return { changed: false, ok: true, errors };
-  let index = startIndex;
-  for (const c of clusters) {
-    if (!c.tabIds.length) continue;
+  const want = new Set(expected);
+  const gidOf = (c) => {
+    if (c.loose) return null;
     const label = otherGroup && isOtherLabel(c.label) ? otherGroup : c.label;
+    return groupIdOf.has(label) ? groupIdOf.get(label) : null;
+  };
+  const sorted = async () => (await api.query()).filter((t) => !t.pinned).sort((a, b) => a.index - b.index);
+  const check = (tabs) => {
+    const order = tabs.filter((t) => want.has(t.id)).map((t) => t.id);
+    if (order.join() !== expected.join()) return false;
+    const pos = tabs.map((t, i) => (want.has(t.id) ? i : -1)).filter((i) => i >= 0);
+    if (pos.length && pos.at(-1) - pos[0] + 1 !== pos.length) return false; // something sits inside
+    const byId = new Map(tabs.map((t) => [t.id, t]));
+    return clusters.every((c) => {
+      const gid = gidOf(c);
+      return c.tabIds.every((id) => (gid == null ? byId.get(id)?.groupId === -1 : byId.get(id)?.groupId === gid));
+    });
+  };
+  if (check(await sorted())) return { changed: false, ok: true, errors };
+  const safe = async (fn, what) => {
     try {
-      if (groupIdOf.has(label)) await api.moveGroup(groupIdOf.get(label), index);
-      else await api.moveTabs(c.tabIds, index);
+      await fn();
     } catch (e) {
-      errors.push(`reorder "${c.label}": ${e?.message || e}`);
+      errors.push(`${what}: ${e?.message || e}`);
     }
-    index += c.tabIds.length;
+  };
+  for (const c of clusters) {
+    const gid = gidOf(c);
+    if (gid != null) await safe(() => api.moveGroup(gid, -1), `move group "${c.label}"`);
+    else for (const id of c.tabIds) await safe(() => api.moveTabs([id], -1), `move tab of "${c.label}"`);
   }
-  return { changed: true, ok: same(await current()), errors };
+  // Browser pages and other loose tabs outside the plan go after it.
+  for (const t of await sorted()) {
+    if (!want.has(t.id) && t.groupId === -1) await safe(() => api.moveTabs([t.id], -1), 'move unplanned tab');
+  }
+  // Inside each group, tabs keep the order they were added in; put them in plan order (a move within
+  // the group's own span keeps the tab in the group).
+  for (const c of clusters) {
+    if (gidOf(c) == null || c.tabIds.length < 2) continue;
+    for (let i = 0; i < c.tabIds.length; i++) {
+      const tabs = await sorted();
+      const start = tabs.findIndex((t) => t.id === c.tabIds[0] || c.tabIds.includes(t.id));
+      if (start < 0 || tabs[start + i]?.id === c.tabIds[i]) continue;
+      const base = (await api.query()).filter((t) => t.pinned).length;
+      await safe(() => api.moveTabs([c.tabIds[i]], base + start + i), `order inside "${c.label}"`);
+    }
+  }
+  return { changed: true, ok: check(await sorted()), errors };
 }

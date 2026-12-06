@@ -40,7 +40,7 @@ export const SITES = [
  * Launch Chromium with the extension. `helper: 'fake' | 'live' | 'none'`.
  * Returns { ctx, sw, extId, home, claudeLog, close }.
  */
-export async function launch({ helper = 'fake', deviceScaleFactor = 1 } = {}) {
+export async function launch({ helper = 'fake', deviceScaleFactor = 1, headless = true, realNetwork = false } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'tidy-e2e-home-'));
   // Chromium reads NativeMessagingHosts/ from its profile dir; use the dir install.sh registers in.
   const profile =
@@ -74,7 +74,7 @@ export async function launch({ helper = 'fake', deviceScaleFactor = 1 } = {}) {
 
   const ctx = await chromium.launchPersistentContext(profile, {
     channel: 'chromium',
-    headless: true,
+    headless,
     viewport: { width: 1280, height: 800 },
     deviceScaleFactor,
     args: [`--disable-extensions-except=${EXT}`, `--load-extension=${EXT}`],
@@ -84,14 +84,15 @@ export async function launch({ helper = 'fake', deviceScaleFactor = 1 } = {}) {
   const extId = new URL(sw.url()).host;
 
   // Serve every https test site locally so no real network is used.
-  await ctx.route(/^https:\/\//, (route) => {
-    const url = route.request().url();
-    const title = (SITES.find(([u]) => u === url) || [url, url])[1];
-    return route.fulfill({
-      contentType: 'text/html; charset=utf-8',
-      body: `<!doctype html><title>${title}</title><h1>${title}</h1>`,
+  if (!realNetwork)
+    await ctx.route(/^https:\/\//, (route) => {
+      const url = route.request().url();
+      const title = (SITES.find(([u]) => u === url) || [url, url])[1];
+      return route.fulfill({
+        contentType: 'text/html; charset=utf-8',
+        body: `<!doctype html><title>${title}</title><h1>${title}</h1>`,
+      });
     });
-  });
 
   return {
     ctx,
@@ -162,7 +163,7 @@ export function setFakeTopics(b, topics) {
  * sit together at the start or end, ungrouped (or in one group titled `otherGroup`); no other tab
  * groups are left over; pinned tabs stay first. Returns a list of problems (empty = good).
  */
-export async function layoutProblems(sw, { otherGroup = '', kept = [] } = {}) {
+export async function layoutProblems(sw, { otherGroup = '', kept = [], otherPosition = 'end' } = {}) {
   const { lastRunFull: run } = await sw.evaluate(() => chrome.storage.session.get('lastRunFull'));
   const st = await sw.evaluate(async () => {
     const [{ windowId }] = await chrome.tabs.query({ url: 'https://*/*' });
@@ -193,7 +194,14 @@ export async function layoutProblems(sw, { otherGroup = '', kept = [] } = {}) {
   for (const g of st.groups) if (!g.title.endsWith(MARK)) problems.push(`group "${g.title}" has no marker`);
   for (const g of st.groups) g.title = g.title.replace(/\u200B+$/, '');
   const isOther = (l) => /^(others?|misc\.?|miscellaneous|uncategori[sz]ed|unsorted|ungrouped)$/i.test(l.trim());
-  const clusters = run.groups.map((g) => ({ label: g.label, ids: g.tabs.map((t) => t.id), other: isOther(g.label) }));
+  let clusters = run.groups.map((g) => ({ label: g.label, ids: g.tabs.map((t) => t.id), other: isOther(g.label) }));
+  // Tabs the browser refused to group (Phi-managed) join the leftovers, on the outer side.
+  const refused = new Set(run.tabGroups?.ungroupable || []);
+  if (refused.size) {
+    clusters = clusters.map((c) => ({ ...c, ids: c.ids.filter((id) => !refused.has(id)) })).filter((c) => c.ids.length);
+    const loose = { label: '(not groupable)', ids: [...refused], loose: true };
+    clusters = otherPosition === 'start' ? [loose, ...clusters] : [...clusters, loose];
+  }
   const pinnedSeen = st.tabs.findIndex((t) => !t.pinned);
   if (st.tabs.slice(pinnedSeen).some((t) => t.pinned)) problems.push('a pinned tab is after an unpinned one');
   const planned = new Set(clusters.flatMap((c) => c.ids));
@@ -210,7 +218,7 @@ export async function layoutProblems(sw, { otherGroup = '', kept = [] } = {}) {
   for (const c of clusters) {
     const gids = new Set(c.ids.map((id) => byId.get(id)?.groupId));
     const want = c.other ? otherGroup : c.label;
-    const real = !c.other && c.ids.length >= 2 && clusters.filter((x) => !x.other).length > 0;
+    const real = !c.other && !c.loose && c.ids.length >= 2 && clusters.filter((x) => !x.other).length > 0;
     const grouped = c.other ? !!otherGroup : real;
     if (!grouped) {
       if ([...gids].some((g) => g !== -1)) problems.push(`"${c.label}" tabs should be ungrouped, are in ${[...gids]}`);
@@ -228,4 +236,20 @@ export async function layoutProblems(sw, { otherGroup = '', kept = [] } = {}) {
   }
   for (const g of st.groups) if (!usedGroups.has(g.id)) problems.push(`stale group "${g.title}" left in the window`);
   return problems;
+}
+
+/**
+ * Make chrome.tabs.group in the extension behave like Phi: any call that includes a tab whose URL
+ * matches `re` ("Phi-managed" bookmark/pinned/AI tabs) is rejected as a whole, with Phi's message.
+ */
+export function simulatePhi(sw, re) {
+  return sw.evaluate((re) => {
+    const real = chrome.tabs.group.bind(chrome.tabs);
+    chrome.tabs.group = async (opts) => {
+      const tabs = await Promise.all(opts.tabIds.map((id) => chrome.tabs.get(id)));
+      if (tabs.some((t) => new RegExp(re).test(t.url)))
+        throw new Error('Phi-managed tabs (bookmark / pinned / AI) cannot be added to tab groups.');
+      return real(opts);
+    };
+  }, re);
 }

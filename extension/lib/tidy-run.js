@@ -3,7 +3,7 @@
 import { computeMovePlan, isInternalTab, realGroups, placeOther } from './core.js';
 import { runCluster } from './backends.js';
 import { probeSettles } from './timeout.js';
-import { applyGroups, enforceOrder, isOwnGroup } from './tab-groups.js';
+import { applyGroups, arrange, isOwnGroup } from './tab-groups.js';
 import { applyWithVerification } from './move-strategies.js';
 import { effectiveTab, skippedKind } from './suspended.js';
 import { guessBrowser, describeGroups, classify, summarize, tabSummary, errorEntry, hintsFor } from './diagnostics.js';
@@ -185,17 +185,68 @@ export async function runTidy({ windowId: hint, settings, onProgress = () => {},
 
     const plan = computeMovePlan(windowTabs, result.groups);
     rec.plan = { startIndex: plan.startIndex, plannedMoves: plan.moves.length, order: plan.order };
-    const api = {
-      query: () => chrome.tabs.query({ windowId }),
-      move: (ids, props) => chrome.tabs.move(ids, props),
-      get: (id) => chrome.tabs.get(id),
-      onMoved: chrome.tabs.onMoved,
-    };
-    step('moving tabs');
-    rec.moves = await applyWithVerification(plan, api, { onProgress: step });
-    for (const r of rec.moves.results)
-      for (const t of r.threw) rec.errors.push({ where: `move:${r.name}`, message: t.error });
-    step(`verification: ${rec.moves.message}`);
+    const groupsOn = settings.createTabGroups && (await probeTabGroups()).usable;
+    if (groupsOn) {
+      // With tab groups: set membership first, then lay the window out block by block. Moving single
+      // tabs while groups exist changes membership (a tab dropped between two tabs of a group joins it,
+      // one moved out of its group leaves it), which left tabs in the wrong place.
+      step('setting tab groups');
+      rec.tabGroups = await tabGroupsStep(windowId, result.groups, settings, result.fallback);
+      for (const m of rec.tabGroups.errors || []) rec.errors.push({ where: 'tabGroups', message: m });
+      step(
+        `tab groups: ${rec.tabGroups.created} created, ${rec.tabGroups.reused} reused, ${rec.tabGroups.renamed} renamed`,
+      );
+      // Tabs the browser refused to put in a group (Phi-managed tabs) join the leftovers, on the
+      // outer side of the "Other" block, so they never sit between groups.
+      const refused = new Set(rec.tabGroups.ungroupable || []);
+      let finalClusters = result.groups;
+      if (refused.size) {
+        const loose = { label: '(not groupable)', tabIds: [...refused], loose: true };
+        const rest = result.groups.map((g) => ({ ...g, tabIds: g.tabIds.filter((id) => !refused.has(id)) }));
+        finalClusters = settings.otherPosition === 'start' ? [loose, ...rest] : [...rest, loose];
+        rec.ungroupable = refused.size;
+        for (const n of rec.tabGroups.notes || []) step(n);
+      }
+      step('arranging tabs');
+      const r = await arrange({
+        clusters: finalClusters,
+        groupIdOf: rec.tabGroups.groupIdOf,
+        otherGroup: otherGroupTitle(settings),
+        api: {
+          query: () => chrome.tabs.query({ windowId }),
+          moveGroup: (id, index) => chrome.tabGroups.move(id, { index }),
+          moveTabs: (ids, index) => chrome.tabs.move(ids, { index }),
+        },
+      });
+      delete rec.tabGroups.groupIdOf; // a Map: not serializable into the run record
+      for (const m of r.errors) rec.errors.push({ where: 'arrange', message: m });
+      rec.moves = {
+        verified: r.ok,
+        winner: 'arrange',
+        alreadyOrdered: !r.changed,
+        results: [],
+        message: r.ok ? (r.changed ? 'Tabs arranged' : 'Tabs already in order') : 'Some tabs are still out of place',
+      };
+      step(`verification: ${rec.moves.message}`);
+    } else {
+      const api = {
+        query: () => chrome.tabs.query({ windowId }),
+        move: (ids, props) => chrome.tabs.move(ids, props),
+        get: (id) => chrome.tabs.get(id),
+        onMoved: chrome.tabs.onMoved,
+      };
+      step('moving tabs');
+      rec.moves = await applyWithVerification(plan, api, { onProgress: step });
+      for (const r of rec.moves.results)
+        for (const t of r.threw) rec.errors.push({ where: `move:${r.name}`, message: t.error });
+      step(`verification: ${rec.moves.message}`);
+      if (settings.createTabGroups) {
+        const probe = await probeTabGroups();
+        rec.tabGroups = { skipped: probe.reason, errors: [probe.reason] };
+        rec.errors.push({ where: 'tabGroups', message: probe.reason });
+        step(`tab groups skipped: ${probe.reason}`);
+      }
+    }
     try {
       rec.after = (await chrome.tabs.query({ windowId }))
         .filter((t) => !t.pinned)
@@ -203,34 +254,6 @@ export async function runTidy({ windowId: hint, settings, onProgress = () => {},
         .map((t) => t.id);
     } catch {
       /* ignore */
-    }
-
-    if (settings.createTabGroups) {
-      step('creating tab groups');
-      rec.tabGroups = await tabGroupsStep(windowId, result.groups, settings, result.fallback);
-      for (const m of rec.tabGroups.errors || []) rec.errors.push({ where: 'tabGroups', message: m });
-      step(
-        rec.tabGroups.skipped
-          ? `tab groups skipped: ${rec.tabGroups.skipped}`
-          : `tab groups: ${rec.tabGroups.created} created, ${rec.tabGroups.reused} reused, ${rec.tabGroups.renamed} renamed`,
-      );
-      if (!rec.tabGroups.skipped) {
-        // Adding tabs to an existing group can shift them; put everything back in plan order.
-        rec.reorder = await enforceOrder({
-          clusters: result.groups,
-          startIndex: plan.startIndex,
-          groupIdOf: rec.tabGroups.groupIdOf,
-          otherGroup: otherGroupTitle(settings),
-          api: {
-            query: () => chrome.tabs.query({ windowId }),
-            moveGroup: (id, index) => chrome.tabGroups.move(id, { index }),
-            moveTabs: (ids, index) => chrome.tabs.move(ids, { index }),
-          },
-        });
-        delete rec.tabGroups.groupIdOf; // a Map: not serializable into the run record
-        for (const m of rec.reorder.errors) rec.errors.push({ where: 'reorder', message: m });
-        if (rec.reorder.changed) step(`reordered after grouping: ${rec.reorder.ok ? 'ok' : 'still out of order'}`);
-      }
     }
   } catch (e) {
     rec.error = String(e?.message || e);

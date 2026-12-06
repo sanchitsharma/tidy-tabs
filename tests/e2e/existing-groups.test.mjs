@@ -4,7 +4,7 @@
 // in one group, leftovers together at the start or end, no stale groups (see layoutProblems).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { launch, openSites, setFakeTopics, layoutProblems, tidyFromPopup } from './harness.mjs';
+import { launch, openSites, setFakeTopics, layoutProblems, tidyFromPopup, simulatePhi } from './harness.mjs';
 
 const PY = ['Python debugging', 'python|stackoverflow|pypi'];
 const LIS = ['Trip to Lisbon', 'lisbon|flight|hotel|booking'];
@@ -35,12 +35,12 @@ function handMade(b) {
   });
 }
 
-async function tidy(b, topics, { otherGroup = '', keep = false } = {}) {
+async function tidy(b, topics, { otherGroup = '', keep = false, otherPosition = 'end' } = {}) {
   setFakeTopics(b, topics);
   const kept = keep ? await handMade(b) : [];
   const popup = await tidyFromPopup(b.ctx, b.extId);
   await popup.close();
-  const problems = await layoutProblems(b.sw, { otherGroup, kept });
+  const problems = await layoutProblems(b.sw, { otherGroup, kept, otherPosition });
   assert.deepEqual(problems, [], `layout after tidy with ${topics.map((t) => t[0]).join(', ')}`);
 }
 
@@ -299,6 +299,83 @@ test('keep my groups off (default): hand-made groups are tidied like any tabs', 
     await userGroup(b, 'stackoverflow|flights', 'Mixed bag');
     await tidy(b, [PY, LIS]);
     assert.deepEqual(await groupTitles(b), ['Python debugging', 'Trip to Lisbon']);
+  } finally {
+    await b.close();
+  }
+});
+
+// ---- Phi: some tabs can never be in a tab group, and Phi rejects the whole call ----
+
+test('Phi-managed tabs: the rest of their task is still grouped; they join the leftovers at the end', async () => {
+  const b = await setup();
+  try {
+    await simulatePhi(b.sw, 'stackoverflow.com/questions/1|flights');
+    await tidy(b, [READ, PY, LIS]);
+    assert.deepEqual(await groupTitles(b), ['Morning reading', 'Python debugging', 'Trip to Lisbon']);
+    await tidy(b, [PY, LIS, COOK]); // re-tidy into existing groups
+  } finally {
+    await b.close();
+  }
+});
+
+test('Phi-managed tabs with an "Others" group at the start and groups already present', async () => {
+  const b = await setup();
+  try {
+    await settings(b, { otherAsGroup: true, otherGroupName: 'Others', otherPosition: 'start' });
+    await userGroup(b, 'news|weather', 'Mine');
+    await simulatePhi(b.sw, 'pypi|booking|mail');
+    await tidy(b, [PY, LIS], { otherGroup: 'Others', otherPosition: 'start' });
+    await tidy(b, [['Others', 'news|weather|mail|recipes'], PY, LIS], { otherGroup: 'Others', otherPosition: 'start' });
+  } finally {
+    await b.close();
+  }
+});
+
+test('Phi-managed tabs: a task left with one groupable tab is not made a group', async () => {
+  const b = await setup();
+  try {
+    await simulatePhi(b.sw, 'lisbon-hotels|flights');
+    await tidy(b, [PY, LIS]);
+    assert.deepEqual(await groupTitles(b), ['Python debugging']);
+  } finally {
+    await b.close();
+  }
+});
+
+// Real use between tidies: new tabs opened from a grouped tab land inside that group.
+function openInsideGroup(b, openerRe, url) {
+  return b.sw.evaluate(
+    async ({ openerRe, url }) => {
+      const tabs = await chrome.tabs.query({ url: 'https://*/*' });
+      const opener = tabs.find((t) => new RegExp(openerRe).test(t.url));
+      const t = await chrome.tabs.create({ url, index: opener.index + 1, active: false });
+      if (opener.groupId !== -1) await chrome.tabs.group({ tabIds: [t.id], groupId: opener.groupId });
+    },
+    { openerRe, url },
+  );
+}
+
+test('new tabs opened inside groups, tasks change, Phi-managed tabs: re-tidy stays clean (live-run repro)', async () => {
+  const b = await setup();
+  try {
+    await settings(b, { otherAsGroup: true, otherGroupName: 'Others' });
+    await simulatePhi(b.sw, 'pypi|flights|recipes');
+    await tidy(b, [READ, PY, LIS], { otherGroup: 'Others' });
+    await openInsideGroup(b, 'asyncio.html', 'https://tennis.example/scores');
+    await openInsideGroup(b, 'alfama', 'https://www.lisbon-hotels.example/sintra');
+    await openInsideGroup(b, 'news', 'https://chess.example/');
+    await tidy(b, [PY, LIS, ['Sports and games', 'tennis|chess']], { otherGroup: 'Others' });
+    await openInsideGroup(b, 'stackoverflow', 'https://docs.python.org/3/library/asyncio-queue.html');
+    await tidy(
+      b,
+      [
+        ['Python reference', 'python|pypi|stackoverflow'],
+        ['Lisbon', 'lisbon|flight|hotel|booking'],
+      ],
+      {
+        otherGroup: 'Others',
+      },
+    );
   } finally {
     await b.close();
   }

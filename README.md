@@ -57,7 +57,8 @@ curl -fsSL https://github.com/sanchitsharma/tidy-tabs/releases/latest/download/u
 ```
 
 Windows isn't supported for the Claude helper yet; use Ollama or Gemini Nano there. Arc isn't supported: its tab
-moves and tab-group APIs don't work for extensions.
+moves and tab-group APIs don't work for extensions. In **Phi**, Phi's own tabs (its bookmark, pinned and AI tabs) can't join tab groups;
+Tidy Tabs groups the rest of each task and moves those tabs to the leftovers.
 
 Setup guide: https://sanchitsharma.github.io/tidy-tabs/setup.html · Privacy policy:
 https://sanchitsharma.github.io/tidy-tabs/privacy.html
